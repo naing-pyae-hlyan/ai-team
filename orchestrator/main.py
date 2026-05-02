@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -16,6 +17,20 @@ from orchestrator import phases
 from orchestrator import prompts_compose
 from orchestrator import scan
 from orchestrator.paths import outbox_dir, resolve_project_root
+
+OUTBOX_ANALYST_RESULT = "analyst_result.json"
+OUTBOX_MANAGER_RESULT = "manager_result.json"
+
+
+def _run_hint() -> str:
+    """Short string to re-invoke this CLI (for printed instructions)."""
+    override = os.environ.get("AI_TEAM_CMD")
+    if override:
+        return override
+    if Path(sys.argv[0]).name == "ai-team":
+        return "ai-team"
+    # Stable hint for symlinked host projects (avoids unittest/pytest argv noise).
+    return "python3 ai-team/orchestrator/main.py"
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -44,6 +59,12 @@ def _parser() -> argparse.ArgumentParser:
 
     sub.add_parser("status", help="Show resolved paths and next pending task")
 
+    sub.add_parser(
+        "continue",
+        aliases=["go"],
+        help="Advance one automated step (emit prompt); prints the only manual step left",
+    )
+
     runp = sub.add_parser("run", help="Emit outbox prompts for a phase")
     run_sub = runp.add_subparsers(dest="run_cmd", required=True)
     run_sub.add_parser("analyze", help="Write analyst prompt + tree summary")
@@ -53,21 +74,37 @@ def _parser() -> argparse.ArgumentParser:
     ing = sub.add_parser("ingest", help="Parse role JSON from file or stdin into ai-memory")
     ing_sub = ing.add_subparsers(dest="ingest_cmd", required=True)
     ia = ing_sub.add_parser("analyst", help="Merge analyst JSON into context")
-    ia.add_argument(
+    iax = ia.add_mutually_exclusive_group(required=False)
+    iax.add_argument(
         "--file",
         "-f",
         metavar="PATH",
-        help="Read JSON from file instead of stdin",
+        help="Read JSON from file (recommended). Use - for stdin.",
+    )
+    iax.add_argument(
+        "--from-outbox",
+        action="store_true",
+        help=f"Read ai-memory/outbox/{OUTBOX_ANALYST_RESULT} (save Cursor output there first)",
     )
     ip = ing_sub.add_parser("plan", help="Replace tasks from manager JSON")
-    ip.add_argument(
+    ipx = ip.add_mutually_exclusive_group(required=False)
+    ipx.add_argument(
         "--file",
         "-f",
         metavar="PATH",
-        help="Read JSON from file instead of stdin",
+        help="Read JSON from file (recommended). Use - for stdin.",
+    )
+    ipx.add_argument(
+        "--from-outbox",
+        action="store_true",
+        help=f"Read ai-memory/outbox/{OUTBOX_MANAGER_RESULT}",
     )
 
-    ct = sub.add_parser("complete-task", help="Mark a task done and optionally enqueue tester")
+    ct = sub.add_parser(
+        "complete-task",
+        aliases=["done"],
+        help="Mark a task done and optionally enqueue tester",
+    )
     ct.add_argument("task_id", help="Task id from tasks.json")
     ct.add_argument(
         "--summary",
@@ -78,9 +115,34 @@ def _parser() -> argparse.ArgumentParser:
     return p
 
 
-def _read_ingest_payload(args: argparse.Namespace) -> str:
-    if getattr(args, "file", None):
-        return Path(args.file).read_text(encoding="utf-8")
+def _read_ingest_payload(
+    args: argparse.Namespace,
+    project_root: Path,
+    *,
+    outbox_filename: str,
+) -> str:
+    if getattr(args, "from_outbox", False):
+        path = memory.ai_memory_dir(project_root) / "outbox" / outbox_filename
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"Missing {path} — save the model JSON there, or use -f / stdin."
+            )
+        return path.read_text(encoding="utf-8")
+    path_arg = getattr(args, "file", None)
+    if path_arg:
+        if str(path_arg) in ("-", "/dev/stdin"):
+            return sys.stdin.read()
+        return Path(path_arg).expanduser().read_text(encoding="utf-8")
+    # Stdin with no pipe: blocks until EOF — users often think the CLI "hangs".
+    if sys.stdin.isatty():
+        print(
+            "Reading JSON from stdin. Paste your JSON, then send end-of-file:\n"
+            "  • macOS / Linux / most Unix: Ctrl+D\n"
+            "  • Windows (cmd.exe): Ctrl+Z then Enter\n"
+            "  • Or: ingest … --from-outbox   (see README)\n"
+            "  • Or: ingest … -f path/to/result.json\n",
+            file=sys.stderr,
+        )
     return sys.stdin.read()
 
 
@@ -174,7 +236,13 @@ def cmd_run_analyze(project_root: Path) -> int:
 
 def cmd_ingest_analyst(args: argparse.Namespace, project_root: Path) -> int:
     memory.ensure_ai_memory(project_root)
-    raw = _read_ingest_payload(args).strip()
+    try:
+        raw = _read_ingest_payload(
+            args, project_root, outbox_filename=OUTBOX_ANALYST_RESULT
+        ).strip()
+    except FileNotFoundError as e:
+        print(str(e), file=sys.stderr)
+        return 2
     if not raw:
         print("No JSON input.", file=sys.stderr)
         return 2
@@ -237,7 +305,13 @@ def cmd_run_plan(project_root: Path) -> int:
 
 def cmd_ingest_plan(args: argparse.Namespace, project_root: Path) -> int:
     memory.ensure_ai_memory(project_root)
-    raw = _read_ingest_payload(args).strip()
+    try:
+        raw = _read_ingest_payload(
+            args, project_root, outbox_filename=OUTBOX_MANAGER_RESULT
+        ).strip()
+    except FileNotFoundError as e:
+        print(str(e), file=sys.stderr)
+        return 2
     if not raw:
         print("No JSON input.", file=sys.stderr)
         return 2
@@ -321,6 +395,92 @@ def cmd_complete_task(args: argparse.Namespace, project_root: Path) -> int:
     return 0
 
 
+def cmd_continue(project_root: Path) -> int:
+    """
+    One command to move the pipeline forward: emit the next automated artifact
+    and print the single manual follow-up (ingest from outbox, or done + continue).
+    """
+    memory.ensure_ai_memory(project_root)
+    ctx = memory.load_context(project_root)
+    doc = memory.load_tasks(project_root)
+    hint = _run_hint()
+
+    for t in doc.get("tasks", []):
+        if t.get("status") == "in_progress":
+            print(
+                f"A task is already in progress: {t.get('id')} ({t.get('role')}).\n"
+                f"Finish it, then:\n"
+                f"  {hint} done {t.get('id')} --summary \"…\"\n"
+                f"  {hint} continue\n",
+                file=sys.stderr,
+            )
+            return 0
+
+    tasks_list = doc.get("tasks", [])
+    if tasks_list and all(t.get("status") == "done" for t in tasks_list):
+        print("All tasks are done. Run `status` for a recap.")
+        return 0
+
+    if not ctx.get("analyst"):
+        print("→ Emitting analyst prompt …\n")
+        rc = cmd_run_analyze(project_root)
+        if rc != 0:
+            return rc
+        ob = memory.ai_memory_dir(project_root) / "outbox"
+        print(
+            f"\n── Next (you) ──\n"
+            f"1. Open {ob / 'analyst_prompt.md'} in Cursor → analyst role.\n"
+            f"2. Save JSON only to:\n"
+            f"   {ob / OUTBOX_ANALYST_RESULT}\n"
+            f"3. {hint} ingest analyst --from-outbox\n"
+            f"4. {hint} continue\n"
+        )
+        return 0
+
+    if not tasks_list:
+        print("→ Emitting manager prompt …\n")
+        rc = cmd_run_plan(project_root)
+        if rc != 0:
+            return rc
+        ob = memory.ai_memory_dir(project_root) / "outbox"
+        print(
+            f"\n── Next (you) ──\n"
+            f"1. Open {ob / 'manager_prompt.md'} → manager role.\n"
+            f"2. Save JSON only to:\n"
+            f"   {ob / OUTBOX_MANAGER_RESULT}\n"
+            f"3. {hint} ingest plan --from-outbox\n"
+            f"4. {hint} continue\n"
+        )
+        return 0
+
+    if not phases.first_pending_task(doc):
+        print("No pending tasks. Run `status`.", file=sys.stderr)
+        return 0
+
+    print("→ Activating next task …\n")
+    rc = cmd_run_next(project_root)
+    if rc != 0:
+        return rc
+    doc2 = memory.load_tasks(project_root)
+    active = None
+    for t in doc2.get("tasks", []):
+        if t.get("status") == "in_progress":
+            active = t
+            break
+    if active:
+        r = (active.get("role") or "task").lower()
+        prompt_path = outbox_dir(project_root) / f"{r}_prompt.md"
+        print(
+            f"\n── Next (you) ──\n"
+            f"Do the work using:\n"
+            f"  {prompt_path}\n"
+            f"Then:\n"
+            f"  {hint} done {active['id']} --summary \"…\"\n"
+            f"  {hint} continue\n"
+        )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = argv if argv is not None else sys.argv[1:]
     args = _parser().parse_args(argv)
@@ -334,6 +494,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_init(args, project_root)
     if args.command == "status":
         return cmd_status(project_root)
+    if args.command in ("continue", "go"):
+        return cmd_continue(project_root)
     if args.command == "run":
         if args.run_cmd == "analyze":
             return cmd_run_analyze(project_root)
@@ -346,7 +508,7 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_ingest_analyst(args, project_root)
         if args.ingest_cmd == "plan":
             return cmd_ingest_plan(args, project_root)
-    if args.command == "complete-task":
+    if args.command in ("complete-task", "done"):
         return cmd_complete_task(args, project_root)
 
     raise RuntimeError("unhandled command")
